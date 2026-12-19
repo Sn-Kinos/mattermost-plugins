@@ -13,7 +13,6 @@ type kvAPI interface {
 	KVList(page, perPage int) ([]string, *model.AppError)
 }
 
-// Keys are "<date>/<user id>/<kind>", so a day's reports sort together.
 func reportKey(date, userID string, k kind) string {
 	return date + "/" + userID + "/" + string(k)
 }

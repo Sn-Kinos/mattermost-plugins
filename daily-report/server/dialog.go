@@ -21,8 +21,6 @@ const (
 func statusField(i int) string  { return "status_" + strconv.Itoa(i) }
 func waitingField(i int) string { return "waiting_" + strconv.Itoa(i) }
 
-// dialogState travels through the client and back on submit. MorningAt pins
-// the morning tasks the evening dialog was built from.
 type dialogState struct {
 	PostID    string `json:"post_id"`
 	MorningAt int64  `json:"morning_at"`
@@ -85,8 +83,10 @@ func eveningDialog(q question, morning *morningEntry, saved *eveningEntry) model
 		for i, s := range statuses {
 			options[i] = &model.PostActionOptions{Text: s.label, Value: string(s.value)}
 		}
+		seen := map[task]int{}
 		for i, t := range morning.Tasks {
-			prev := r.progressOf(t)
+			prev := r.progressOf(t, seen[t])
+			seen[t]++
 			elements = append(elements,
 				model.DialogElement{
 					DisplayName: fmt.Sprintf("할 일 %d", i+1),
@@ -116,11 +116,15 @@ func eveningDialog(q question, morning *morningEntry, saved *eveningEntry) model
 	return newDialog(q, "저녁 보고", state, elements)
 }
 
-func (r eveningReport) progressOf(t task) progress {
+func (r eveningReport) progressOf(t task, nth int) progress {
 	for _, p := range r.Tasks {
-		if p.task == t {
+		if p.task != t {
+			continue
+		}
+		if nth == 0 {
 			return p
 		}
+		nth--
 	}
 	return progress{}
 }
