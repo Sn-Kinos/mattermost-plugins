@@ -1,0 +1,13 @@
+{
+  "id": "io.github.sn-kinos.daily-report",
+  "name": "Daily Report",
+  "description": "Collect daily reports through a button on a bot question and an input dialog, and store them per date and person.",
+  "version": "0.1.0",
+  "min_server_version": "12.1.0",
+  "server": {
+    "executables": {
+      "linux-amd64": "server/dist/plugin-linux-amd64",
+      "linux-arm64": "server/dist/plugin-linux-arm64"
+    }
+  }
+}

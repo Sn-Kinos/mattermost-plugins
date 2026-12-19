@@ -1,4 +1,4 @@
-PLUGINS := translator shift-actions move-to-thread scheduled-messages
+PLUGINS := translator shift-actions move-to-thread scheduled-messages daily-report
 
 .PHONY: test dist verify
 
