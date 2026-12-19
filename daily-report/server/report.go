@@ -70,8 +70,6 @@ type eveningReport struct {
 	Tomorrow []task     `json:"tomorrow"`
 }
 
-// meta ties a stored report to the question it answers and the reply that
-// shows it in that question's thread.
 type meta struct {
 	QuestionID string `json:"question_id"`
 	ReplyID    string `json:"reply_id"`
@@ -110,6 +108,20 @@ func lines(text string) []string {
 	return out
 }
 
+func fields(re *regexp.Regexp, line string) []string {
+	m := re.FindStringSubmatch(line)
+	if m == nil {
+		return nil
+	}
+	out := make([]string, len(m)-1)
+	for i, s := range m[1:] {
+		if out[i] = strings.TrimSpace(s); out[i] == "" {
+			return nil
+		}
+	}
+	return out
+}
+
 func badLine(line, format string) rejection {
 	return rejection(fmt.Sprintf("「%s」 꼴로 고쳐 주세요: %s", format, line))
 }
@@ -117,11 +129,11 @@ func badLine(line, format string) rejection {
 func parseTasks(text string) ([]task, error) {
 	var tasks []task
 	for _, line := range lines(text) {
-		m := taskLine.FindStringSubmatch(line)
+		m := fields(taskLine, line)
 		if m == nil {
 			return nil, badLine(line, taskFormat)
 		}
-		tasks = append(tasks, task{strings.TrimSpace(m[1]), strings.TrimSpace(m[2]), strings.TrimSpace(m[3])})
+		tasks = append(tasks, task{m[0], m[1], m[2]})
 	}
 	return tasks, nil
 }
@@ -129,11 +141,11 @@ func parseTasks(text string) ([]task, error) {
 func parseDelays(text string) ([]delay, error) {
 	var delays []delay
 	for _, line := range lines(text) {
-		m := delayLine.FindStringSubmatch(line)
+		m := fields(delayLine, line)
 		if m == nil {
 			return nil, badLine(line, delayFormat)
 		}
-		delays = append(delays, delay{strings.TrimSpace(m[1]), strings.TrimSpace(m[2]), m[3], strings.TrimSpace(m[4])})
+		delays = append(delays, delay{m[0], m[1], m[2], m[3]})
 	}
 	return delays, nil
 }

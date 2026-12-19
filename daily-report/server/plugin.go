@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/mattermost/mattermost/server/public/model"
@@ -13,6 +14,10 @@ import (
 
 type Plugin struct {
 	plugin.MattermostPlugin
+	// submitting serializes submissions, so a reply and its stored report
+	// change together and an evening report sees the morning it was built from.
+	// Team Edition runs a single server.
+	submitting sync.Mutex
 }
 
 func (p *Plugin) ServeHTTP(_ *plugin.Context, w http.ResponseWriter, r *http.Request) {
@@ -109,7 +114,9 @@ func (p *Plugin) serveSubmit(w http.ResponseWriter, r *http.Request, userID stri
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
+	p.submitting.Lock()
 	fieldErrs, err := p.submit(state, req.Submission, userID)
+	p.submitting.Unlock()
 	if reason, ok := isRejection(err); ok {
 		writeJSON(w, model.SubmitDialogResponse{Error: string(reason)})
 		return
@@ -178,9 +185,6 @@ func (p *Plugin) submit(state dialogState, sub map[string]any, userID string) (m
 	}
 }
 
-// publish shows the report as the reporter's reply in the question's thread.
-// A report keeps one reply: resubmitting edits it, and answering another
-// question for the same day and kind moves it there.
 func (p *Plugin) publish(q question, userID string, m *meta, text string) error {
 	title := map[kind]string{morning: "아침", evening: "저녁"}[q.Kind]
 	text = fmt.Sprintf("#### %s %s 보고\n%s", q.Date, title, text)
@@ -198,11 +202,6 @@ func (p *Plugin) publish(q question, userID string, m *meta, text string) error 
 			return appErr
 		}
 	}
-	if m.ReplyID != "" && m.QuestionID != q.PostID {
-		if appErr := p.API.DeletePost(m.ReplyID); appErr != nil && appErr.StatusCode != http.StatusNotFound {
-			return appErr
-		}
-	}
 	post, appErr := p.API.CreatePost(&model.Post{
 		UserId:    userID,
 		ChannelId: q.ChannelID,
@@ -211,6 +210,11 @@ func (p *Plugin) publish(q question, userID string, m *meta, text string) error 
 	})
 	if appErr != nil {
 		return appErr
+	}
+	if m.ReplyID != "" && m.QuestionID != q.PostID {
+		if appErr := p.API.DeletePost(m.ReplyID); appErr != nil && appErr.StatusCode != http.StatusNotFound {
+			return appErr
+		}
 	}
 	*m = meta{QuestionID: q.PostID, ReplyID: post.Id, AskedBy: q.AskedBy, UpdatedAt: model.GetMillis()}
 	return nil
@@ -262,7 +266,7 @@ func (p *Plugin) serveReports(w http.ResponseWriter, r *http.Request, userID str
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	if reader.IsBot && !reader.IsSystemAdmin() {
+	if reader.IsBot {
 		reports = askedBy(reports, reader.Id)
 	}
 	writeJSON(w, map[string][]dayReport{"reports": reports})
@@ -314,7 +318,6 @@ func (p *Plugin) reports(from, to, onlyUserID string) ([]dayReport, error) {
 	return reports, nil
 }
 
-// askedBy keeps the halves of each day that answer the bot's own questions.
 func askedBy(reports []dayReport, botID string) []dayReport {
 	out := []dayReport{}
 	for _, r := range reports {
