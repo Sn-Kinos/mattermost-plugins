@@ -72,10 +72,13 @@ func morningDialog(q question, saved *morningEntry) model.OpenDialogRequest {
 	})
 }
 
-func answerElements(i int, label, help string, prev answer) []model.DialogElement {
+func answerElements(i int, label, help, evidence string, prev answer) []model.DialogElement {
 	options := make([]*model.PostActionOptions, len(statuses))
 	for j, s := range statuses {
 		options[j] = &model.PostActionOptions{Text: s.label, Value: string(s.value)}
+		if s.value == done && evidence != "" {
+			options[j].Text += " · " + evidence
+		}
 	}
 	return []model.DialogElement{
 		{
@@ -105,14 +108,6 @@ func (it item) label(i int) string {
 	return fmt.Sprintf("체크리스트 %d", i+1)
 }
 
-func (it item) help() string {
-	if it.Evidence == "" {
-		return clip(it.Text, model.DialogElementHelpTextMaxLength)
-	}
-	note := "\n\n완료로 보임: " + it.Evidence
-	return clip(it.Text, model.DialogElementHelpTextMaxLength-len(note)) + note
-}
-
 func eveningDialog(q question, basis eveningBasis, saved *eveningEntry) model.OpenDialogRequest {
 	var r eveningReport
 	if saved != nil {
@@ -122,7 +117,7 @@ func eveningDialog(q question, basis eveningBasis, saved *eveningEntry) model.Op
 	switch {
 	case basis.items != nil:
 		for i, it := range basis.items.Items {
-			elements = append(elements, answerElements(i, it.label(i), it.help(), r.answerFor(it))...)
+			elements = append(elements, answerElements(i, it.label(i), it.Text, it.Evidence, r.answerFor(it))...)
 		}
 	case basis.morning != nil:
 		seen := map[task]int{}
@@ -130,7 +125,7 @@ func eveningDialog(q question, basis eveningBasis, saved *eveningEntry) model.Op
 			prev := r.progressOf(t, seen[t])
 			seen[t]++
 			label := fmt.Sprintf("할 일 %d", i+1)
-			elements = append(elements, answerElements(i, label, clip(t.String(), model.DialogElementHelpTextMaxLength), prev.answer)...)
+			elements = append(elements, answerElements(i, label, clip(t.String(), model.DialogElementHelpTextMaxLength), "", prev.answer)...)
 		}
 	}
 	elements = append(elements,
