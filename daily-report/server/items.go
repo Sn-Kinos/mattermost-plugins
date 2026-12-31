@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -12,7 +13,7 @@ import (
 const (
 	maxItems         = 50
 	maxItemIDBytes   = 64
-	maxItemTextBytes = 300
+	maxItemTextBytes = model.DialogElementHelpTextMaxLength
 	maxEvidenceBytes = 90
 )
 
@@ -94,8 +95,8 @@ func (p *Plugin) serveItems(w http.ResponseWriter, r *http.Request, userID strin
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	entry := itemsEntry{SetBy: bot.Id, UpdatedAt: model.GetMillis(), Items: list}
-	if err := p.putItems(reportKey(date, person.Id, itemList), entry); err != nil {
+	entry, err := p.putItems(reportKey(date, person.Id, itemList), itemsEntry{SetBy: bot.Id, UpdatedAt: model.GetMillis(), Items: list})
+	if err != nil {
 		p.API.LogError("put daily report items", "err", err.Error())
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
@@ -103,14 +104,21 @@ func (p *Plugin) serveItems(w http.ResponseWriter, r *http.Request, userID strin
 	writeJSON(w, entry)
 }
 
-func (p *Plugin) putItems(key string, entry itemsEntry) error {
+func (p *Plugin) putItems(key string, entry itemsEntry) (itemsEntry, error) {
 	p.writing.Lock()
 	defer p.writing.Unlock()
 	if len(entry.Items) == 0 {
 		if appErr := p.API.KVDelete(key); appErr != nil {
-			return appErr
+			return itemsEntry{}, appErr
 		}
-		return nil
+		return entry, nil
 	}
-	return save(p.API, key, entry)
+	saved, err := load[itemsEntry](p.API, key)
+	if err != nil {
+		return itemsEntry{}, err
+	}
+	if saved != nil && saved.SetBy == entry.SetBy && reflect.DeepEqual(saved.Items, entry.Items) {
+		return *saved, nil
+	}
+	return entry, save(p.API, key, entry)
 }
