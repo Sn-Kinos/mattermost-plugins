@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -24,6 +25,7 @@ func waitingField(i int) string { return "waiting_" + strconv.Itoa(i) }
 type dialogState struct {
 	PostID    string `json:"post_id"`
 	MorningAt int64  `json:"morning_at"`
+	ItemsAt   int64  `json:"items_at"`
 }
 
 func textarea(name, label, value, placeholder string, optional bool) model.DialogElement {
@@ -70,42 +72,65 @@ func morningDialog(q question, saved *morningEntry) model.OpenDialogRequest {
 	})
 }
 
-func eveningDialog(q question, morning *morningEntry, saved *eveningEntry) model.OpenDialogRequest {
+func answerElements(i int, label, help string, prev answer) []model.DialogElement {
+	options := make([]*model.PostActionOptions, len(statuses))
+	for j, s := range statuses {
+		options[j] = &model.PostActionOptions{Text: s.label, Value: string(s.value)}
+	}
+	return []model.DialogElement{
+		{
+			DisplayName: label,
+			Name:        statusField(i),
+			Type:        "radio",
+			Default:     string(prev.Status),
+			HelpText:    help,
+			Options:     options,
+		},
+		{
+			DisplayName: fmt.Sprintf("기다리는 것 %d", i+1),
+			Name:        waitingField(i),
+			Type:        "text",
+			Default:     prev.WaitingFor,
+			Placeholder: "대기 중이면 누구에게서 무엇을",
+			Optional:    true,
+			MaxLength:   model.DialogElementTextMaxLength,
+		},
+	}
+}
+
+func (it item) label(i int) string {
+	if slices.Contains(it.Sources, fromMorning) {
+		return fmt.Sprintf("할 일 %d", i+1)
+	}
+	return fmt.Sprintf("체크리스트 %d", i+1)
+}
+
+func (it item) help() string {
+	if it.Evidence == "" {
+		return clip(it.Text, model.DialogElementHelpTextMaxLength)
+	}
+	note := "\n\n완료로 보임: " + it.Evidence
+	return clip(it.Text, model.DialogElementHelpTextMaxLength-len(note)) + note
+}
+
+func eveningDialog(q question, basis eveningBasis, saved *eveningEntry) model.OpenDialogRequest {
 	var r eveningReport
 	if saved != nil {
 		r = saved.eveningReport
 	}
-	state := dialogState{PostID: q.PostID}
 	var elements []model.DialogElement
-	if morning != nil {
-		state.MorningAt = morning.UpdatedAt
-		options := make([]*model.PostActionOptions, len(statuses))
-		for i, s := range statuses {
-			options[i] = &model.PostActionOptions{Text: s.label, Value: string(s.value)}
+	switch {
+	case basis.items != nil:
+		for i, it := range basis.items.Items {
+			elements = append(elements, answerElements(i, it.label(i), it.help(), r.answerFor(it))...)
 		}
+	case basis.morning != nil:
 		seen := map[task]int{}
-		for i, t := range morning.Tasks {
+		for i, t := range basis.morning.Tasks {
 			prev := r.progressOf(t, seen[t])
 			seen[t]++
-			elements = append(elements,
-				model.DialogElement{
-					DisplayName: fmt.Sprintf("할 일 %d", i+1),
-					Name:        statusField(i),
-					Type:        "radio",
-					Default:     string(prev.Status),
-					HelpText:    clip(t.String(), model.DialogElementHelpTextMaxLength),
-					Options:     options,
-				},
-				model.DialogElement{
-					DisplayName: fmt.Sprintf("기다리는 것 %d", i+1),
-					Name:        waitingField(i),
-					Type:        "text",
-					Default:     prev.WaitingFor,
-					Placeholder: "대기 중이면 누구에게서 무엇을",
-					Optional:    true,
-					MaxLength:   model.DialogElementTextMaxLength,
-				},
-			)
+			label := fmt.Sprintf("할 일 %d", i+1)
+			elements = append(elements, answerElements(i, label, clip(t.String(), model.DialogElementHelpTextMaxLength), prev.answer)...)
 		}
 	}
 	elements = append(elements,
@@ -113,7 +138,19 @@ func eveningDialog(q question, morning *morningEntry, saved *eveningEntry) model
 		textarea(fieldSent, "고객에게 나간 것", strings.Join(r.Sent, "\n"), "한 줄에 하나씩", true),
 		textarea(fieldTomorrow, "내일 할 일", joinLines(r.Tomorrow), "한 줄에 하나씩: "+taskFormat, true),
 	)
-	return newDialog(q, "저녁 보고", state, elements)
+	return newDialog(q, "저녁 보고", basis.stamp(q.PostID), elements)
+}
+
+func (r eveningReport) answerFor(it item) answer {
+	for _, c := range r.Checks {
+		if c.ID == it.ID {
+			return c.answer
+		}
+	}
+	if it.Suggested == looksDone {
+		return answer{Status: done}
+	}
+	return answer{}
 }
 
 func (r eveningReport) progressOf(t task, nth int) progress {
@@ -127,6 +164,21 @@ func (r eveningReport) progressOf(t task, nth int) progress {
 		nth--
 	}
 	return progress{}
+}
+
+func parseAnswer(sub map[string]any, i int, errs map[string]string) answer {
+	a := answer{Status: status(submitted(sub, statusField(i)))}
+	if _, ok := a.Status.label(); !ok {
+		errs[statusField(i)] = "완료·진행 중·대기 중 중 하나를 골라 주세요."
+		return a
+	}
+	if a.Status == waiting {
+		a.WaitingFor = submitted(sub, waitingField(i))
+		if a.WaitingFor == "" {
+			errs[waitingField(i)] = "누구에게서 무엇을 기다리는지 적어 주세요."
+		}
+	}
+	return a
 }
 
 func submitted(sub map[string]any, name string) string {
@@ -145,23 +197,18 @@ func parseMorning(sub map[string]any) (morningReport, map[string]string) {
 	return morningReport{Tasks: tasks, Blocked: submitted(sub, fieldBlocked)}, nil
 }
 
-func parseEvening(sub map[string]any, morningTasks []task) (eveningReport, map[string]string) {
+func parseEvening(sub map[string]any, basis eveningBasis) (eveningReport, map[string]string) {
 	errs := map[string]string{}
 	var r eveningReport
-	for i, t := range morningTasks {
-		s := status(submitted(sub, statusField(i)))
-		if _, ok := s.label(); !ok {
-			errs[statusField(i)] = "완료·진행 중·대기 중 중 하나를 골라 주세요."
-			continue
+	switch {
+	case basis.items != nil:
+		for i, it := range basis.items.Items {
+			r.Checks = append(r.Checks, check{item: it, answer: parseAnswer(sub, i, errs)})
 		}
-		p := progress{task: t, Status: s}
-		if s == waiting {
-			p.WaitingFor = submitted(sub, waitingField(i))
-			if p.WaitingFor == "" {
-				errs[waitingField(i)] = "누구에게서 무엇을 기다리는지 적어 주세요."
-			}
+	case basis.morning != nil:
+		for i, t := range basis.morning.Tasks {
+			r.Tasks = append(r.Tasks, progress{task: t, answer: parseAnswer(sub, i, errs)})
 		}
-		r.Tasks = append(r.Tasks, p)
 	}
 	var err error
 	if r.Delays, err = parseDelays(submitted(sub, fieldDelays)); err != nil {

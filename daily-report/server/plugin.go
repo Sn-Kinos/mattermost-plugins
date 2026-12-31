@@ -14,10 +14,10 @@ import (
 
 type Plugin struct {
 	plugin.MattermostPlugin
-	// submitting serializes submissions, so a reply and its stored report
-	// change together and an evening report sees the morning it was built from.
-	// Team Edition runs a single server.
-	submitting sync.Mutex
+	// writing serializes submissions and item lists, so a reply and its stored
+	// report change together and an evening report sees the rows it was built
+	// from. Team Edition runs a single server.
+	writing sync.Mutex
 }
 
 func (p *Plugin) ServeHTTP(_ *plugin.Context, w http.ResponseWriter, r *http.Request) {
@@ -33,6 +33,8 @@ func (p *Plugin) ServeHTTP(_ *plugin.Context, w http.ResponseWriter, r *http.Req
 		p.serveSubmit(w, r, userID)
 	case r.Method == http.MethodGet && r.URL.Path == "/reports":
 		p.serveReports(w, r, userID)
+	case r.Method == http.MethodPut && r.URL.Path == "/items":
+		p.serveItems(w, r, userID)
 	default:
 		http.NotFound(w, r)
 	}
@@ -83,7 +85,7 @@ func (p *Plugin) open(req model.PostActionIntegrationRequest, userID string) err
 		}
 		dialog = morningDialog(q, saved)
 	case evening:
-		am, err := load[morningEntry](p.API, reportKey(q.Date, userID, morning))
+		basis, err := p.loadEveningBasis(q, userID)
 		if err != nil {
 			return err
 		}
@@ -91,7 +93,7 @@ func (p *Plugin) open(req model.PostActionIntegrationRequest, userID string) err
 		if err != nil {
 			return err
 		}
-		dialog = eveningDialog(q, am, saved)
+		dialog = eveningDialog(q, basis, saved)
 	}
 	dialog.TriggerId = req.TriggerId
 	if appErr := p.API.OpenInteractiveDialog(dialog); appErr != nil {
@@ -114,9 +116,9 @@ func (p *Plugin) serveSubmit(w http.ResponseWriter, r *http.Request, userID stri
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
-	p.submitting.Lock()
+	p.writing.Lock()
 	fieldErrs, err := p.submit(state, req.Submission, userID)
-	p.submitting.Unlock()
+	p.writing.Unlock()
 	if reason, ok := isRejection(err); ok {
 		writeJSON(w, model.SubmitDialogResponse{Error: string(reason)})
 		return
@@ -154,19 +156,17 @@ func (p *Plugin) submit(state dialogState, sub map[string]any, userID string) (m
 		}
 		return nil, save(p.API, key, entry)
 	default:
-		am, err := load[morningEntry](p.API, reportKey(q.Date, userID, morning))
+		basis, err := p.loadEveningBasis(q, userID)
 		if err != nil {
 			return nil, err
 		}
-		var tasks []task
-		var morningAt int64
-		if am != nil {
-			tasks, morningAt = am.Tasks, am.UpdatedAt
-		}
-		if morningAt != state.MorningAt {
+		if basis.stamp(q.PostID) != state {
+			if basis.items != nil || state.ItemsAt != 0 {
+				return nil, rejection("그사이 할 일 목록이 바뀌었습니다. 창을 닫고 버튼을 다시 눌러 주세요.")
+			}
 			return nil, rejection("그사이 아침 보고가 바뀌었습니다. 창을 닫고 버튼을 다시 눌러 주세요.")
 		}
-		report, fieldErrs := parseEvening(sub, tasks)
+		report, fieldErrs := parseEvening(sub, basis)
 		if fieldErrs != nil {
 			return fieldErrs, nil
 		}
@@ -183,6 +183,37 @@ func (p *Plugin) submit(state dialogState, sub map[string]any, userID string) (m
 		}
 		return nil, save(p.API, key, entry)
 	}
+}
+
+type eveningBasis struct {
+	morning *morningEntry
+	items   *itemsEntry
+}
+
+func (p *Plugin) loadEveningBasis(q question, userID string) (eveningBasis, error) {
+	am, err := load[morningEntry](p.API, reportKey(q.Date, userID, morning))
+	if err != nil {
+		return eveningBasis{}, err
+	}
+	list, err := load[itemsEntry](p.API, reportKey(q.Date, userID, itemList))
+	if err != nil {
+		return eveningBasis{}, err
+	}
+	if list != nil && list.SetBy != q.AskedBy {
+		list = nil
+	}
+	return eveningBasis{morning: am, items: list}, nil
+}
+
+func (b eveningBasis) stamp(postID string) dialogState {
+	s := dialogState{PostID: postID}
+	switch {
+	case b.items != nil:
+		s.ItemsAt = b.items.UpdatedAt
+	case b.morning != nil:
+		s.MorningAt = b.morning.UpdatedAt
+	}
+	return s
 }
 
 func (p *Plugin) publish(q question, userID string, m *meta, text string) error {
@@ -228,6 +259,8 @@ type dayReport struct {
 	Username string        `json:"username"`
 	Morning  *morningEntry `json:"morning"`
 	Evening  *eveningEntry `json:"evening"`
+	Checks   []check       `json:"checks,omitempty"`
+	items    *itemsEntry
 }
 
 func (p *Plugin) serveReports(w http.ResponseWriter, r *http.Request, userID string) {
@@ -267,7 +300,13 @@ func (p *Plugin) serveReports(w http.ResponseWriter, r *http.Request, userID str
 		return
 	}
 	if reader.IsBot {
-		reports = askedBy(reports, reader.Id)
+		reports = ownedBy(reports, reader.Id)
+	}
+	for i := range reports {
+		reports[i].Checks = checksOf(reports[i].items, reports[i].Evening)
+		if reports[i].Evening != nil {
+			reports[i].Evening.Checks = nil
+		}
 	}
 	writeJSON(w, map[string][]dayReport{"reports": reports})
 }
@@ -307,6 +346,10 @@ func (p *Plugin) reports(from, to, onlyUserID string) ([]dayReport, error) {
 			if reports[i].Evening, err = load[eveningEntry](p.API, key); err != nil {
 				return nil, err
 			}
+		case itemList:
+			if reports[i].items, err = load[itemsEntry](p.API, key); err != nil {
+				return nil, err
+			}
 		}
 	}
 	sort.Slice(reports, func(i, j int) bool {
@@ -318,7 +361,7 @@ func (p *Plugin) reports(from, to, onlyUserID string) ([]dayReport, error) {
 	return reports, nil
 }
 
-func askedBy(reports []dayReport, botID string) []dayReport {
+func ownedBy(reports []dayReport, botID string) []dayReport {
 	out := []dayReport{}
 	for _, r := range reports {
 		if r.Morning != nil && r.Morning.AskedBy != botID {
@@ -327,8 +370,30 @@ func askedBy(reports []dayReport, botID string) []dayReport {
 		if r.Evening != nil && r.Evening.AskedBy != botID {
 			r.Evening = nil
 		}
-		if r.Morning != nil || r.Evening != nil {
+		if r.items != nil && r.items.SetBy != botID {
+			r.items = nil
+		}
+		if r.Morning != nil || r.Evening != nil || r.items != nil {
 			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func checksOf(list *itemsEntry, ev *eveningEntry) []check {
+	var out []check
+	answered := map[string]bool{}
+	if ev != nil {
+		for _, c := range ev.Checks {
+			out = append(out, c)
+			answered[c.ID] = true
+		}
+	}
+	if list != nil {
+		for _, it := range list.Items {
+			if !answered[it.ID] {
+				out = append(out, check{item: it, answer: answer{Status: unconfirmed}})
+			}
 		}
 	}
 	return out
