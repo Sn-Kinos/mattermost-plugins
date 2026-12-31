@@ -1,5 +1,5 @@
 PLUGIN_ID := io.github.sn-kinos.daily-report
-VERSION := 0.1.0
+VERSION := 0.2.0
 ARCHIVE := dist/$(PLUGIN_ID)-$(VERSION).tar.gz
 GOFLAGS := -trimpath -buildvcs=false -ldflags='-buildid='
 

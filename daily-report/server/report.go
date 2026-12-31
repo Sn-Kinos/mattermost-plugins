@@ -9,16 +9,18 @@ import (
 type kind string
 
 const (
-	morning kind = "morning"
-	evening kind = "evening"
+	morning  kind = "morning"
+	evening  kind = "evening"
+	itemList kind = "items"
 )
 
 type status string
 
 const (
-	done       status = "done"
-	inProgress status = "in_progress"
-	waiting    status = "waiting"
+	done        status = "done"
+	inProgress  status = "in_progress"
+	waiting     status = "waiting"
+	unconfirmed status = "unconfirmed"
 )
 
 var statuses = []struct {
@@ -45,10 +47,47 @@ type task struct {
 	Due     string `json:"due"`
 }
 
-type progress struct {
-	task
+type answer struct {
 	Status     status `json:"status"`
 	WaitingFor string `json:"waiting_for,omitempty"`
+}
+
+type progress struct {
+	task
+	answer
+}
+
+type source string
+
+const (
+	fromMorning   source = "morning"
+	fromChecklist source = "checklist"
+)
+
+type suggestion string
+
+const (
+	looksDone suggestion = "done"
+	unknown   suggestion = "unknown"
+)
+
+type item struct {
+	ID        string     `json:"id"`
+	Text      string     `json:"text"`
+	Sources   []source   `json:"sources"`
+	Suggested suggestion `json:"suggested"`
+	Evidence  string     `json:"evidence,omitempty"`
+}
+
+type check struct {
+	item
+	answer
+}
+
+type itemsEntry struct {
+	SetBy     string `json:"set_by"`
+	UpdatedAt int64  `json:"updated_at"`
+	Items     []item `json:"items"`
 }
 
 type delay struct {
@@ -65,6 +104,7 @@ type morningReport struct {
 
 type eveningReport struct {
 	Tasks    []progress `json:"tasks"`
+	Checks   []check    `json:"checks,omitempty"`
 	Delays   []delay    `json:"delays"`
 	Sent     []string   `json:"sent_to_clients"`
 	Tomorrow []task     `json:"tomorrow"`
@@ -198,18 +238,30 @@ func (r morningReport) message() string {
 	return m.String()
 }
 
+func (a answer) line(text string) string {
+	label, _ := a.Status.label()
+	line := fmt.Sprintf("%s · %s", label, text)
+	if a.Status == waiting {
+		line += " — 기다리는 것: " + a.WaitingFor
+	}
+	return line
+}
+
 func (r eveningReport) message() string {
 	var m message
 	if len(r.Tasks) > 0 {
-		items := make([]string, len(r.Tasks))
+		lines := make([]string, len(r.Tasks))
 		for i, p := range r.Tasks {
-			label, _ := p.Status.label()
-			items[i] = fmt.Sprintf("%s · [%s] %s", label, p.Project, p.Title)
-			if p.Status == waiting {
-				items[i] += " — 기다리는 것: " + p.WaitingFor
-			}
+			lines[i] = p.line(fmt.Sprintf("[%s] %s", p.Project, p.Title))
 		}
-		m.section("아침 할 일", items)
+		m.section("아침 할 일", lines)
+	}
+	if len(r.Checks) > 0 {
+		lines := make([]string, len(r.Checks))
+		for i, c := range r.Checks {
+			lines[i] = c.line(c.Text)
+		}
+		m.section("오늘 할 일", lines)
 	}
 	delays := make([]string, len(r.Delays))
 	for i, d := range r.Delays {
