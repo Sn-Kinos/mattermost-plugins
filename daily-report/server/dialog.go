@@ -6,7 +6,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/mattermost/mattermost/server/public/model"
 )
@@ -40,14 +39,6 @@ func textarea(name, label, value, placeholder string, optional bool) model.Dialo
 	}
 }
 
-func clip(s string, limit int) string {
-	for len(s) > limit {
-		_, size := utf8.DecodeLastRuneInString(s)
-		s = s[:len(s)-size]
-	}
-	return s
-}
-
 func newDialog(q question, title string, state dialogState, elements []model.DialogElement) model.OpenDialogRequest {
 	encoded, _ := json.Marshal(state)
 	return model.OpenDialogRequest{
@@ -72,7 +63,7 @@ func morningDialog(q question, saved *morningEntry) model.OpenDialogRequest {
 	})
 }
 
-func answerElements(i int, label, help, evidence string, prev answer) []model.DialogElement {
+func answerElements(i int, title, evidence string, prev answer) []model.DialogElement {
 	options := make([]*model.PostActionOptions, len(statuses))
 	for j, s := range statuses {
 		options[j] = &model.PostActionOptions{Text: s.label, Value: string(s.value)}
@@ -82,11 +73,12 @@ func answerElements(i int, label, help, evidence string, prev answer) []model.Di
 	}
 	return []model.DialogElement{
 		{
-			DisplayName: label,
+			// Over the 24-byte DisplayName limit on purpose: Mattermost 12.1 only
+			// logs a warning and shows the label in full above the options.
+			DisplayName: fmt.Sprintf("%d. %s", i+1, title),
 			Name:        statusField(i),
 			Type:        "radio",
 			Default:     string(prev.Status),
-			HelpText:    help,
 			Options:     options,
 		},
 		{
@@ -101,11 +93,11 @@ func answerElements(i int, label, help, evidence string, prev answer) []model.Di
 	}
 }
 
-func (it item) label(i int) string {
+func (it item) title() string {
 	if slices.Contains(it.Sources, fromMorning) {
-		return fmt.Sprintf("할 일 %d", i+1)
+		return it.Text
 	}
-	return fmt.Sprintf("체크리스트 %d", i+1)
+	return it.Text + " (체크리스트)"
 }
 
 func eveningDialog(q question, basis eveningBasis, saved *eveningEntry) model.OpenDialogRequest {
@@ -117,15 +109,14 @@ func eveningDialog(q question, basis eveningBasis, saved *eveningEntry) model.Op
 	switch {
 	case basis.items != nil:
 		for i, it := range basis.items.Items {
-			elements = append(elements, answerElements(i, it.label(i), it.Text, it.Evidence, r.answerFor(it))...)
+			elements = append(elements, answerElements(i, it.title(), it.Evidence, r.answerFor(it))...)
 		}
 	case basis.morning != nil:
 		seen := map[task]int{}
 		for i, t := range basis.morning.Tasks {
 			prev := r.progressOf(t, seen[t])
 			seen[t]++
-			label := fmt.Sprintf("할 일 %d", i+1)
-			elements = append(elements, answerElements(i, label, clip(t.String(), model.DialogElementHelpTextMaxLength), "", prev.answer)...)
+			elements = append(elements, answerElements(i, t.String(), "", prev.answer)...)
 		}
 	}
 	elements = append(elements,
